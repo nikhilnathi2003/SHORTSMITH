@@ -4,7 +4,8 @@ from google_auth_oauthlib.flow import Flow
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
-os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")  # allow http on localhost
+from errors import SetupError
+
 os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 
 SCOPES = [
@@ -24,10 +25,21 @@ def redirect_uri():
     return os.getenv("OAUTH_REDIRECT") or (base_url() + "/oauth/callback")
 
 
+if redirect_uri().startswith(("http://localhost", "http://127.0.0.1")):
+    # OAuth normally insists on https; plain http is allowed for localhost only.
+    os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
+
+
+def callback_url(query_string):
+    """The callback as Google sent it. Built from the configured address because
+    behind an https proxy the request itself arrives as http."""
+    return redirect_uri() + "?" + query_string
+
+
 def _client_config():
     cid = os.getenv("GOOGLE_CLIENT_ID"); cs = os.getenv("GOOGLE_CLIENT_SECRET")
     if not cid or not cs or cid.startswith("your_"):
-        raise RuntimeError("GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET not set in backend/.env")
+        raise SetupError("GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET not set in backend/.env")
     return {"web": {"client_id": cid, "client_secret": cs,
                     "auth_uri": "https://accounts.google.com/o/oauth2/auth",
                     "token_uri": "https://oauth2.googleapis.com/token",

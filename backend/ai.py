@@ -2,6 +2,8 @@
 import os, json
 from groq import Groq
 
+from errors import SetupError
+
 _client = None
 
 
@@ -10,7 +12,7 @@ def client():
     if _client is None:
         key = os.getenv("GROQ_API_KEY")
         if not key or key.startswith("your_"):
-            raise RuntimeError("GROQ_API_KEY is not set. Add it to backend/.env")
+            raise SetupError("GROQ_API_KEY is not set. Add it to backend/.env")
         _client = Groq(api_key=key)
     return _client
 

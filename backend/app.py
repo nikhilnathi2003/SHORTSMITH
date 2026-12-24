@@ -9,25 +9,32 @@ platforms (YouTube / TikTok / Instagram) -> auto-upload:
     at post time. TikTok goes to the user's drafts until the app passes
     TikTok's audit; Instagram requires the app to be deployed (public URL).
 """
-import os, json, tempfile, subprocess, traceback, secrets, threading, time as _time
+import os, re, json, tempfile, subprocess, secrets, threading, time as _time
 from datetime import datetime, timedelta
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from flask import Flask, request, jsonify, session, redirect, send_from_directory, send_file
+from flask import Flask, request, jsonify, session, redirect, send_from_directory
 
 load_dotenv()
-from flask_cors import CORS
 import ai, youtube, aggregate, db, auth, channel, tiktok, meta
+from errors import SetupError, log_exception, public_message
+
+DEMO = os.getenv("DEMO_MODE") == "1"
 
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 app = Flask(__name__)
-app.secret_key = os.getenv("SECRET_KEY") or secrets.token_hex(16)
-CORS(app, supports_credentials=True)
+# Without SECRET_KEY a random key is used: safe, but every restart signs users out.
+app.secret_key = os.getenv("SECRET_KEY") or secrets.token_hex(32)
 app.config["MAX_CONTENT_LENGTH"] = 300 * 1024 * 1024
+# The page is served by this app, so no other origin needs access (no CORS), and the
+# session cookie is not sent with requests that other sites make.
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = auth.base_url().startswith("https://")
 
 WEEKDAYS = {"monday":0,"tuesday":1,"wednesday":2,"thursday":3,"friday":4,"saturday":5,"sunday":6}
 
@@ -40,8 +47,10 @@ def _tz():
 def next_occurrence(weekday_name, time_str):
     tz = _tz(); now = datetime.now(tz)
     wd = WEEKDAYS.get((weekday_name or "").strip().lower(), now.weekday())
-    try: hh, mm = [int(x) for x in (time_str or "12:00").split(":")[:2]]
-    except Exception: hh, mm = 12, 0
+    try:
+        hh, mm = [int(x) for x in (time_str or "12:00").split(":")[:2]]
+        if not (0 <= hh < 24 and 0 <= mm < 60): raise ValueError
+    except ValueError: hh, mm = 12, 0
     days = (wd - now.weekday()) % 7
     cand = now.replace(hour=hh, minute=mm, second=0, microsecond=0) + timedelta(days=days)
     if cand <= now + timedelta(minutes=10): cand += timedelta(days=7)
@@ -49,11 +58,37 @@ def next_occurrence(weekday_name, time_str):
             cand.strftime("%A · %I:%M %p"))
 
 
+# Only real media containers. Playlist formats are left out because they can point
+# ffmpeg at other files or addresses.
+MEDIA_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mp3"
+
+
 def _extract_audio(video_path):
     out = video_path + ".mp3"
-    subprocess.run(["ffmpeg","-y","-i",video_path,"-vn","-ac","1","-ar","16000","-b:a","64k",out],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["ffmpeg","-nostdin","-y","-protocol_whitelist","file",
+                    "-format_whitelist",MEDIA_FORMATS,"-i",video_path,
+                    "-vn","-ac","1","-ar","16000","-b:a","64k",out],
+                   check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return out
+
+
+def _fail(message):
+    """Back to the page, which shows the message as plain text."""
+    return redirect("/?" + urlencode({"error": message}))
+
+
+def _state_ok(name):
+    """Check an OAuth callback belongs to a sign-in this browser started (one use)."""
+    expected = session.pop(name, None)
+    given = request.args.get("state", "")
+    return bool(expected) and secrets.compare_digest(expected.encode(), given.encode())
+
+
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    return resp
 
 
 def current_user():
@@ -70,22 +105,34 @@ def home():
 @app.get("/media/<name>")
 def media(name):
     """Public fetch URL for queued videos (Instagram pulls from here)."""
-    safe = os.path.basename(name)
-    path = os.path.join(UPLOAD_DIR, safe)
-    if not os.path.exists(path):
+    if not re.fullmatch(r"[0-9a-f]{20}\.mp4", name) or \
+            not os.path.isfile(os.path.join(UPLOAD_DIR, name)):
         return jsonify({"error": "not found"}), 404
-    return send_file(path, mimetype="video/mp4")
+    return send_from_directory(UPLOAD_DIR, name, mimetype="video/mp4")
+
+
+@app.get("/vendor/<path:name>")
+def vendor(name):
+    return send_from_directory(os.path.join(WEB_DIR, "vendor"), name)
 
 
 @app.get("/api/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "demo": DEMO}
 
 
 # ---------------- YouTube auth ----------------
 @app.get("/login")
 def login():
-    flow = auth.make_flow()
+    if DEMO:
+        import demo
+        session["uid"] = demo.UID
+        return redirect("/")
+    if request.host.startswith("127.0.0.1") and auth.base_url().startswith("http://localhost"):
+        # Google returns to localhost, which does not share cookies with 127.0.0.1.
+        return redirect(auth.base_url() + "/login")
+    try: flow = auth.make_flow()
+    except SetupError as e: return _fail(str(e))
     url, state = flow.authorization_url(access_type="offline", prompt="consent",
                                         include_granted_scopes="true")
     session["oauth_state"] = state
@@ -94,9 +141,13 @@ def login():
 
 @app.get("/oauth/callback")
 def oauth_callback():
+    if not _state_ok("oauth_state"):
+        return _fail("This sign-in link has expired. Please sign in again.")
+    if request.args.get("error"):
+        return _fail("Google sign-in was cancelled.")
     try:
-        flow = auth.make_flow(state=session.get("oauth_state"))
-        flow.fetch_token(authorization_response=request.url)
+        flow = auth.make_flow(state=request.args["state"])
+        flow.fetch_token(authorization_response=auth.callback_url(request.query_string.decode()))
         creds = flow.credentials
         info = auth.userinfo(creds)
         stats = channel.channel_stats(creds)
@@ -107,8 +158,8 @@ def oauth_callback():
         session["uid"] = uid
         return redirect("/")
     except Exception as e:
-        traceback.print_exc()
-        return redirect("/?error=" + str(e)[:120])
+        log_exception()
+        return _fail(public_message(e))
 
 
 @app.post("/api/logout")
@@ -121,7 +172,7 @@ def logout():
 def tiktok_login():
     if not current_user(): return redirect("/")
     if not tiktok.configured():
-        return redirect("/?error=TikTok keys not set in .env yet")
+        return _fail("TikTok keys are not set in backend/.env yet.")
     state = secrets.token_hex(12); session["tt_state"] = state
     verifier, challenge = tiktok.new_pkce_pair()
     session["tt_verifier"] = verifier
@@ -133,17 +184,17 @@ def tiktok_callback():
     try:
         user = current_user()
         if not user: return redirect("/")
-        if request.args.get("state") != session.get("tt_state"):
-            return redirect("/?error=TikTok state mismatch")
-        tok = tiktok.exchange_code(request.args.get("code", ""), session.get("tt_verifier", ""))
+        if not _state_ok("tt_state"):
+            return _fail("This TikTok link has expired. Please connect again.")
+        tok = tiktok.exchange_code(request.args.get("code", ""), session.pop("tt_verifier", ""))
         info = tiktok.display_name(tok["access_token"])
         db.save_platform(user["uid"], "tiktok", tok["access_token"],
                          tok.get("refresh_token",""),
                          _time.time() + int(tok.get("expires_in", 86400)), info)
         return redirect("/")
     except Exception as e:
-        traceback.print_exc()
-        return redirect("/?error=" + str(e)[:120])
+        log_exception()
+        return _fail(public_message(e))
 
 
 # ---------------- Instagram / Meta auth ----------------
@@ -151,7 +202,7 @@ def tiktok_callback():
 def meta_login():
     if not current_user(): return redirect("/")
     if not meta.configured():
-        return redirect("/?error=Instagram keys not set in .env yet")
+        return _fail("Instagram keys are not set in backend/.env yet.")
     state = secrets.token_hex(12); session["mt_state"] = state
     return redirect(meta.auth_url(state))
 
@@ -161,18 +212,18 @@ def meta_callback():
     try:
         user = current_user()
         if not user: return redirect("/")
-        if request.args.get("state") != session.get("mt_state"):
-            return redirect("/?error=Meta state mismatch")
+        if not _state_ok("mt_state"):
+            return _fail("This Instagram link has expired. Please connect again.")
         tok = meta.exchange_code(request.args.get("code", ""))
         ig = meta.find_ig_account(tok["access_token"])
         if not ig:
-            return redirect("/?error=No Instagram Business account linked to a Facebook Page was found")
+            return _fail("No Instagram Business account linked to a Facebook Page was found.")
         db.save_platform(user["uid"], "instagram", tok["access_token"], "",
                          _time.time() + int(tok.get("expires_in", 5184000)), ig)
         return redirect("/")
     except Exception as e:
-        traceback.print_exc()
-        return redirect("/?error=" + str(e)[:120])
+        log_exception()
+        return _fail(public_message(e))
 
 
 # ---------------- me / platforms ----------------
@@ -197,8 +248,8 @@ def me():
                                           "configured": meta.configured(),
                                           "info": plats.get("instagram", {})}}})
     except Exception as e:
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+        log_exception()
+        return jsonify({"error": public_message(e)}), 500
 
 
 # ---------------- analyze ----------------
@@ -210,9 +261,14 @@ def analyze():
         if "video" in request.files:
             f = request.files["video"]
             with tempfile.TemporaryDirectory() as tmp:
-                vp = os.path.join(tmp, f.filename or "short.mp4"); f.save(vp)
-                try: ap = _extract_audio(vp)
-                except (subprocess.CalledProcessError, FileNotFoundError): ap = vp
+                # Fixed name: the client's file name is never used as a path.
+                vp = os.path.join(tmp, "short.mp4"); f.save(vp)
+                if DEMO: ap = vp
+                else:
+                    try: ap = _extract_audio(vp)
+                    except FileNotFoundError: ap = vp  # no ffmpeg: Groq accepts small videos
+                    except subprocess.SubprocessError:
+                        return jsonify({"error": "Could not read any audio from that file."}), 400
                 source_text = ai.transcribe(ap)
         else:
             source_text = (request.get_json(silent=True) or {}).get("topic", "").strip()
@@ -233,8 +289,8 @@ def analyze():
                         "evidence": {"sample_size": stats["sample_size"],
                                      "top_performers": stats["top_performers"]}})
     except Exception as e:
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+        log_exception()
+        return jsonify({"error": public_message(e)}), 500
 
 
 # ---------------- schedule ----------------
@@ -242,24 +298,29 @@ def analyze():
 def schedule():
     user = current_user()
     if not user: return jsonify({"error": "not_signed_in"}), 401
+    path, keep_file = None, False
     try:
         f = request.files.get("video")
         if not f: return jsonify({"error": "Missing video file."}), 400
         title = request.form.get("title", "Untitled")
         description = request.form.get("description", "")
-        tags = [t.lstrip("#") for t in json.loads(request.form.get("hashtags", "[]"))]
+        try:
+            tags = [str(t).lstrip("#") for t in json.loads(request.form.get("hashtags", "[]"))]
+            platforms = list(json.loads(request.form.get("platforms", '["youtube"]')))
+        except (ValueError, TypeError):
+            return jsonify({"error": "hashtags and platforms must be JSON lists."}), 400
         caption = description + "\n\n" + " ".join("#" + t for t in tags)
-        platforms = json.loads(request.form.get("platforms", '["youtube"]'))
         weekday = request.form.get("best_weekday", "")
         time_str = request.form.get("suggested_time", "")
         thumb = request.form.get("thumb", "")
+        if not thumb.startswith("data:image/"): thumb = ""
         publish_iso, publish_label = next_occurrence(weekday, time_str)
 
         fname = f"{secrets.token_hex(10)}.mp4"
         path = os.path.join(UPLOAD_DIR, fname)
         f.save(path)
 
-        results, keep_file = {}, False
+        results = {}
 
         if "youtube" in platforms:
             creds = auth.creds_from_json(user["token_json"])
@@ -285,15 +346,14 @@ def schedule():
             else:
                 results["instagram"] = "not_connected"
 
-        if not keep_file:
-            try: os.remove(path)
-            except OSError: pass
-
         return jsonify({"ok": True, "results": results,
                         "publish_at": publish_iso, "publish_label": publish_label})
     except Exception as e:
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+        log_exception()
+        return jsonify({"error": public_message(e)}), 500
+    finally:
+        # Also runs when the YouTube upload fails, so videos never pile up.
+        if path and not keep_file: _remove(path)
 
 
 # ---------------- library ----------------
@@ -319,50 +379,66 @@ def library():
 
 
 # ---------------- background scheduler (TikTok + Instagram) ----------------
+def _remove(path):
+    try: os.remove(path)
+    except OSError: pass
+
+
+def _post(job, acct, path):
+    """Post one due job. Returns (new status, id on the platform)."""
+    if job["platform"] == "tiktok":
+        tok = acct["access_token"]
+        if (acct.get("expires_at") or 0) < _time.time() and acct.get("refresh_token"):
+            r = tiktok.refresh(acct["refresh_token"])
+            tok = r["access_token"]
+            db.save_platform(job["uid"], "tiktok", tok,
+                             r.get("refresh_token", acct["refresh_token"]),
+                             _time.time() + int(r.get("expires_in", 86400)),
+                             acct.get("meta", {}))
+        pid = tiktok.post_video(tok, path, job["title"])
+        return ("posted" if tiktok.DIRECT_POST else "drafted"), pid
+    if job["platform"] == "instagram":
+        base = meta.base_url()
+        if base.startswith("http://localhost"):
+            raise SetupError("Instagram needs the app deployed (public BASE_URL).")
+        mid = meta.publish_reel(acct["access_token"], acct["meta"].get("ig_id", ""),
+                                f"{base}/media/{job['file_path']}", job["description"])
+        return "posted", mid
+    raise ValueError(f"unknown platform {job['platform']!r}")
+
+
+def run_due_jobs():
+    now_iso = datetime.now(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for job in db.due_pending(now_iso):
+        path = os.path.join(UPLOAD_DIR, job["file_path"] or "")
+        acct = db.get_platform(job["uid"], job["platform"])
+        if not acct or not os.path.isfile(path):
+            db.mark(job["id"], "failed"); continue
+        try:
+            db.mark(job["id"], *_post(job, acct, path))
+        except Exception:
+            log_exception()
+            db.mark(job["id"], "failed")
+        # Delete the video once no other pending job needs it.
+        if not any(j["file_path"] == job["file_path"] for j in db.due_pending("9999")):
+            _remove(path)
+
+
 def scheduler_loop():
     while True:
-        try:
-            now_iso = datetime.now(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
-            for job in db.due_pending(now_iso):
-                path = os.path.join(UPLOAD_DIR, job["file_path"] or "")
-                acct = db.get_platform(job["uid"], job["platform"])
-                if not acct or not os.path.exists(path):
-                    db.mark(job["id"], "failed"); continue
-                try:
-                    if job["platform"] == "tiktok":
-                        tok = acct["access_token"]
-                        if acct.get("expires_at", 0) < _time.time() and acct.get("refresh_token"):
-                            r = tiktok.refresh(acct["refresh_token"])
-                            tok = r["access_token"]
-                            db.save_platform(job["uid"], "tiktok", tok,
-                                             r.get("refresh_token", acct["refresh_token"]),
-                                             _time.time() + int(r.get("expires_in", 86400)),
-                                             acct.get("meta", {}))
-                        pid = tiktok.post_video(tok, path, job["title"])
-                        db.mark(job["id"], "drafted" if not tiktok.DIRECT_POST else "posted", pid)
-                    elif job["platform"] == "instagram":
-                        base = os.getenv("BASE_URL", "http://localhost:5000").rstrip("/")
-                        if base.startswith("http://localhost"):
-                            raise RuntimeError("Instagram needs the app deployed (public BASE_URL).")
-                        video_url = f"{base}/media/{job['file_path']}"
-                        mid = meta.publish_reel(acct["access_token"],
-                                                acct["meta"].get("ig_id", ""),
-                                                video_url, job["description"])
-                        db.mark(job["id"], "posted", mid)
-                    # clean file if no other pending jobs use it
-                    others = [j for j in db.due_pending("9999") if j["file_path"] == job["file_path"]]
-                    if not others:
-                        try: os.remove(path)
-                        except OSError: pass
-                except Exception:
-                    traceback.print_exc()
-                    db.mark(job["id"], "failed")
-        except Exception:
-            traceback.print_exc()
+        try: run_due_jobs()
+        except Exception: log_exception()
         _time.sleep(60)
 
 
-threading.Thread(target=scheduler_loop, daemon=True).start()
+if DEMO:
+    import sys, demo
+    demo.install(sys.modules[__name__])
+elif os.getenv("RUN_SCHEDULER", "1") == "1":
+    threading.Thread(target=scheduler_loop, daemon=True).start()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True, use_reloader=False)
+    # Local only by default, debugger off: the debug console can run code, so it must
+    # never be reachable from the network.
+    app.run(host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "5000")),
+            debug=os.getenv("FLASK_DEBUG") == "1", use_reloader=False)

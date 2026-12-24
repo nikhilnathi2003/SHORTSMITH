@@ -30,8 +30,10 @@ def _timing(videos):
         hours[dt.hour] += 1; days[dt.weekday()] += 1
     if not hours: return None
     ph = hours.most_common(1)[0][0]; pd = days.most_common(1)[0][0]
+    # 30 minutes before a 00:00 peak is 23:30 on the day before.
+    upload_day = (pd - 1) % 7 if ph == 0 else pd
     sug = (datetime(2000,1,1,ph,0) - timedelta(minutes=30)).time()
-    return {"timezone": str(tz), "best_weekday": WEEKDAYS[pd],
+    return {"timezone": str(tz), "best_weekday": WEEKDAYS[upload_day],
             "peak_publish_hour": f"{ph:02d}:00",
             "suggested_upload_time": sug.strftime("%H:%M"),
             "explanation": (f"Top Shorts in this niche cluster around {ph:02d}:00 on "

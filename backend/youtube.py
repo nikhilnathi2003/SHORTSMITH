@@ -1,6 +1,8 @@
 """YouTube Data API search with SQLite caching (quota-friendly)."""
 import os, re, json, time, sqlite3, requests
 
+from errors import SetupError
+
 API_ROOT = "https://www.googleapis.com/youtube/v3"
 DB_PATH = os.path.join(os.path.dirname(__file__), "cache.db")
 SEARCH_TTL = VIDEO_TTL = 24 * 3600
@@ -16,7 +18,7 @@ def _db():
 def _key():
     key = os.getenv("YOUTUBE_API_KEY")
     if not key or key.startswith("your_"):
-        raise RuntimeError("YOUTUBE_API_KEY is not set in backend/.env")
+        raise SetupError("YOUTUBE_API_KEY is not set in backend/.env")
     return key
 
 
