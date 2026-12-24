@@ -1,0 +1,16 @@
+# Secrets
+.env
+
+# Local data (sign-in tokens, queue, API cache, uploaded videos)
+*.db
+backend/uploads/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+.venv/
+
+# Logs
+*.log
