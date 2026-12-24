@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet" />
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="/vendor/three-r128.min.js"></script>
 <style>
   :root{--ink:#050609;--card:rgba(255,255,255,.05);--card2:rgba(255,255,255,.09);--border:rgba(255,255,255,.12);--text:#f0f2f5;--muted:#8b94a2;--ember:#ff5a3c;--ember2:#ff8559;--amber:#ffc857;--violet:#8a5cff;--green:#37d39b;--r:22px;}
   *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}
@@ -98,7 +98,7 @@
   .tdot{width:19px;height:19px;border-radius:50%;border:2px solid var(--border);flex:none;transition:.25s;position:relative;}
   .trow.sel .tdot{border-color:var(--amber);box-shadow:0 0 14px rgba(255,200,87,.5);}
   .trow.sel .tdot::after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--amber);}
-  .trow span{flex:1;font-size:15px;} .trow.sel span{color:#fff;font-weight:600;}
+  .trow span:not(.tdot){flex:1;font-size:15px;} .trow.sel span:not(.tdot){color:#fff;font-weight:600;}
   .copy{flex:none;background:var(--card2);border:1px solid var(--border);color:var(--text);border-radius:10px;padding:7px 12px;font-size:12px;cursor:pointer;transition:.15s;}
   .copy:hover{border-color:var(--amber);} .copy:active{transform:scale(.94);} .copy.done{border-color:var(--amber);color:var(--amber);}
   .desc{line-height:1.6;font-size:14px;margin-bottom:12px;}
@@ -142,7 +142,7 @@
   .lbar{width:180px;height:4px;border-radius:99px;background:var(--card2);margin-top:18px;overflow:hidden;}
   .lbar i{display:block;height:100%;width:40%;border-radius:99px;background:linear-gradient(90deg,var(--amber),var(--ember));animation:slide 1.3s ease-in-out infinite;}
   @keyframes slide{0%{transform:translateX(-120%);}100%{transform:translateX(330%);}}
-  #toast{position:absolute;left:50%;bottom:96px;transform:translateX(-50%) translateY(20px);background:var(--green);color:#04130d;font-weight:600;font-size:14px;padding:12px 18px;border-radius:13px;z-index:30;opacity:0;transition:.3s;text-align:center;max-width:88%;box-shadow:0 14px 34px -10px rgba(55,211,155,.7);}
+  #toast{pointer-events:none;position:absolute;left:50%;bottom:96px;transform:translateX(-50%) translateY(20px);background:var(--green);color:#04130d;font-weight:600;font-size:14px;padding:12px 18px;border-radius:13px;z-index:30;opacity:0;transition:.3s;text-align:center;max-width:88%;box-shadow:0 14px 34px -10px rgba(55,211,155,.7);}
   #toast.on{opacity:1;transform:translateX(-50%) translateY(0);}
 
   /* platform connect chips + toggles */
@@ -159,12 +159,15 @@
   .ptg.dis{opacity:.42;cursor:not-allowed;}
   .ptg .sm{display:block;font-size:9.5px;font-weight:500;color:var(--muted);margin-top:2px;}
   .pbadge{font-family:"JetBrains Mono",monospace;font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;padding:3px 8px;border-radius:999px;border:1px solid var(--border);color:var(--muted);flex:none;}
-  .pbadge.yt{color:#ff6b6b;border-color:rgba(255,0,0,.4);} .pbadge.tt{color:#7ee7e0;border-color:rgba(126,231,224,.4);} .pbadge.ig{color:#ff8ac2;border-color:rgba(255,138,194,.4);}
+  .pbadge.p-yt{color:#ff6b6b;border-color:rgba(255,0,0,.4);} .pbadge.p-tt{color:#7ee7e0;border-color:rgba(126,231,224,.4);} .pbadge.p-ig{color:#ff8ac2;border-color:rgba(255,138,194,.4);}
+  #demoBar{display:none;position:absolute;top:0;left:0;right:0;z-index:40;background:var(--amber);color:#1a0c07;font-size:12px;font-weight:600;text-align:center;padding:6px 10px;}
+  #app.demo .scroll{padding-top:44px;}
   @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;}}
 </style>
 </head>
 <body>
 <div id="app">
+  <div id="demoBar">Demo mode: sample data. Nothing is analysed or uploaded.</div>
   <div id="universe"></div>
   <div class="vignette"></div>
 
@@ -369,6 +372,10 @@ const U=(function(){
 })();
 
 const $=id=>document.getElementById(id);
+/* Titles, descriptions and errors come from other people's videos, the language model or
+   the server, so they are always escaped before they go into innerHTML. */
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+const httpUrl=u=>/^https?:\/\//i.test(u||"")?u:"";
 const state={me:null,libTab:"next",chosen:null,plan:null,thumb:"",selTitle:""};
 function toast(m){const t=$("toast");t.textContent=m;t.classList.add("on");setTimeout(()=>t.classList.remove("on"),3000);}
 function fmt(n){n=+n||0;return n>=1e6?(n/1e6).toFixed(2).replace(/\.?0+$/,"")+"M":n>=1e3?(n/1e3).toFixed(1).replace(/\.0$/,"")+"K":""+n;}
@@ -418,8 +425,11 @@ let stt,si;
 function loaderOn(first){$("loader").classList.add("on");U.mode("stunt",$("loader3d"));si=0;$("lstatus").textContent=first||STAT[0];stt=setInterval(()=>{si=(si+1)%STAT.length;$("lstatus").textContent=STAT[si];},1700);}
 function loaderOff(){clearInterval(stt);$("loader").classList.remove("on");U.mode(document.querySelector(".screen.active").id==="connect"?"hero":"ambient");}
 
+let DEMO=false;
 async function boot(){
   U.mode("hero");
+  try{DEMO=(await (await fetch("/api/health")).json()).demo;}catch(e){}
+  if(DEMO){$("demoBar").style.display="block";$("app").classList.add("demo");$("signin").textContent="Open the demo";}
   const p=new URLSearchParams(location.search);
   if(p.get("error")){$("cerr").style.display="block";$("cerr").textContent="Sign-in error: "+p.get("error");}
   try{const r=await fetch("/api/me");if(r.ok){state.me=await r.json();buildHome();go("home");}else go("connect");}catch(e){go("connect");}
@@ -435,7 +445,7 @@ function buildHome(){
   $("chandle").textContent=ch.channel_id?("youtube.com/channel/"+ch.channel_id).slice(0,34):"";
   $("vids").textContent=fmt(ch.videos);
   const rail=$("rail");rail.innerHTML="";
-  (state.me.top||[]).forEach(s=>{const c=document.createElement("div");c.className="vcard";c.innerHTML=(s.thumb?'<img src="'+s.thumb+'">':'')+'<div class="ov"></div><div class="t">'+s.title+'</div><div class="v">'+fmt(s.views)+' views</div>';rail.appendChild(c);});
+  (state.me.top||[]).forEach(s=>{const c=document.createElement("div");c.className="vcard";c.innerHTML=(s.thumb?'<img src="'+esc(s.thumb)+'" alt="">':'')+'<div class="ov"></div><div class="t">'+esc(s.title)+'</div><div class="v">'+fmt(s.views)+' views</div>';rail.appendChild(c);});
   if(!(state.me.top||[]).length)rail.innerHTML='<div class="empty">No Shorts on your channel yet.</div>';
 }
 let statsDone=false;
@@ -461,22 +471,22 @@ $("analyzeBtn").addEventListener("click",async()=>{
   if(!state.chosen){toast("Pick a Short first");return;}
   loaderOn();
   try{const body=new FormData();body.append("video",state.chosen);const r=await fetch("/api/analyze",{method:"POST",body});const d=await r.json();if(!r.ok)throw new Error(d.error||"Analysis failed");state.plan=d;state.selTitle=(d.recommendation.titles||[""])[0];loaderOff();renderPlan(d);}
-  catch(e){loaderOff();$("gen").innerHTML='<p class="err">'+e.message+'</p>';}
+  catch(e){loaderOff();$("gen").innerHTML='<p class="err">'+esc(e.message)+'</p>';}
 });
 function cbtn(text,label){const b=document.createElement("button");b.className="copy";b.textContent=label||"Copy";b.onclick=ev=>{ev.stopPropagation();navigator.clipboard.writeText(text);b.textContent="✓";b.classList.add("done");setTimeout(()=>{b.textContent=label||"Copy";b.classList.remove("done");},1200);};return b;}
 function renderPlan(d){
   const wrap=$("gen");wrap.innerHTML="";const r=d.recommendation,t=r.timing;
-  const n=document.createElement("p");n.className="muted";n.style.fontSize="14px";n.innerHTML="Read as <b style='color:#fff'>"+(d.niche||"")+"</b> · learned from "+(d.evidence.sample_size||0)+" top Shorts";wrap.appendChild(n);
-  if(t){const c=document.createElement("div");c.className="card timing";c.innerHTML='<div class="timing-head"><span class="eyebrow">Best time to post</span><div class="big">'+(t.best_weekday||"")+' · '+(t.suggested_upload_time||"")+'</div><p class="muted" style="font-size:13px;line-height:1.5">'+(t.explanation||"")+'</p></div>';
+  const n=document.createElement("p");n.className="muted";n.style.fontSize="14px";n.innerHTML="Read as <b style='color:#fff'>"+esc(d.niche)+"</b> · learned from "+(+d.evidence.sample_size||0)+(DEMO?" sample":"")+" top Shorts";wrap.appendChild(n);
+  if(t){const c=document.createElement("div");c.className="card timing";c.innerHTML='<div class="timing-head"><span class="eyebrow">Best time to post</span><div class="big">'+esc(t.best_weekday)+' · '+esc(t.suggested_upload_time)+'</div><p class="muted" style="font-size:13px;line-height:1.5">'+esc(t.explanation)+'</p></div>';
     if(t.hour_histogram){const max=Math.max.apply(null,Object.values(t.hour_histogram).concat([1]));const h=document.createElement("div");h.className="hist";Object.entries(t.hour_histogram).forEach(([hr,nn])=>{const bar=document.createElement("div");bar.className="bar"+((t.peak_publish_hour||"").indexOf(hr)===0?" peak":"");bar.style.setProperty("--bh",(nn/max*100)+"%");h.appendChild(bar);});c.appendChild(h);}
     tilt(c,4);wrap.appendChild(c);}
   const ti=document.createElement("div");ti.className="card";ti.innerHTML='<span class="eyebrow">Pick your title</span>';
-  (r.titles||[]).forEach((x,i)=>{const row=document.createElement("div");row.className="trow"+(i===0?" sel":"");row.innerHTML='<span class="tdot"></span><span>'+x+'</span>';const cb=cbtn(x);row.appendChild(cb);row.addEventListener("click",()=>{state.selTitle=x;ti.querySelectorAll(".trow").forEach(rr=>rr.classList.remove("sel"));row.classList.add("sel");});ti.appendChild(row);});wrap.appendChild(ti);
-  const de=document.createElement("div");de.className="card";de.innerHTML='<span class="eyebrow">Description</span><p class="desc">'+(r.description||"")+'</p>';de.appendChild(cbtn(r.description||"","Copy description"));wrap.appendChild(de);
+  (r.titles||[]).forEach((x,i)=>{const row=document.createElement("div");row.className="trow"+(i===0?" sel":"");row.innerHTML='<span class="tdot"></span><span>'+esc(x)+'</span>';const cb=cbtn(x);row.appendChild(cb);row.addEventListener("click",()=>{state.selTitle=x;ti.querySelectorAll(".trow").forEach(rr=>rr.classList.remove("sel"));row.classList.add("sel");});ti.appendChild(row);});wrap.appendChild(ti);
+  const de=document.createElement("div");de.className="card";de.innerHTML='<span class="eyebrow">Description</span><p class="desc">'+esc(r.description)+'</p>';de.appendChild(cbtn(r.description||"","Copy description"));wrap.appendChild(de);
   const h=document.createElement("div");h.className="card";h.innerHTML='<span class="eyebrow">Hashtags</span>';const ch=document.createElement("div");ch.className="chips";const norm=x=>x.startsWith("#")?x:"#"+x;(r.hashtags||[]).forEach((x,i)=>{const sp=document.createElement("span");sp.className="chip";sp.style.animationDelay=(i*45)+"ms";sp.textContent=norm(x);ch.appendChild(sp);});h.appendChild(ch);h.appendChild(cbtn((r.hashtags||[]).map(norm).join(" "),"Copy all"));wrap.appendChild(h);
   const day=t?((t.best_weekday||"")+" · "+(t.suggested_upload_time||"")):"the best time";
   const conf=document.createElement("button");conf.className="cta";conf.textContent="Auto-upload — schedule for "+day;conf.onclick=schedule;wrap.appendChild(conf);
-  if(d.evidence.top_performers&&d.evidence.top_performers.length){const e=document.createElement("div");e.className="card";e.innerHTML='<span class="eyebrow">What this is based on</span>';d.evidence.top_performers.forEach(p=>{const row=document.createElement("div");row.className="row";row.innerHTML='<a href="'+p.url+'" target="_blank" rel="noreferrer" style="color:#f0f2f5;text-decoration:none;font-size:14px">'+p.title+'</a><span class="mono muted" style="font-size:12px">'+(p.views||0).toLocaleString()+'</span>';e.appendChild(row);});wrap.appendChild(e);}
+  if(d.evidence.top_performers&&d.evidence.top_performers.length){const e=document.createElement("div");e.className="card";e.innerHTML='<span class="eyebrow">What this is based on</span>';d.evidence.top_performers.forEach(p=>{const row=document.createElement("div");row.className="row";const u=httpUrl(p.url);row.innerHTML='<a '+(u?'href="'+esc(u)+'" ':'')+'target="_blank" rel="noreferrer" style="color:#f0f2f5;text-decoration:none;font-size:14px">'+esc(p.title)+'</a><span class="mono muted" style="font-size:12px">'+(p.views||0).toLocaleString()+'</span>';e.appendChild(row);});wrap.appendChild(e);}
 }
 async function schedule(){
   if(!state.chosen||!state.plan){toast("Analyze a Short first");return;}
@@ -498,9 +508,9 @@ function renderLib(){
   $("tabNext").classList.toggle("on",state.libTab==="next");$("tabPub").classList.toggle("on",state.libTab==="published");
   const list=$("libList");list.innerHTML="";const arr=state.libTab==="next"?libData.up_next:libData.published;
   if(!arr.length){list.innerHTML='<div class="empty">'+(state.libTab==="next"?"Nothing scheduled yet. Upload a Short and hit auto-upload.":"Nothing published through ShortSmith yet.")+'</div>';return;}
-  arr.forEach(it=>{const el=document.createElement("div");el.className="item";const pub=state.libTab==="published";const pb=it.platform==="youtube"?"yt":(it.platform==="tiktok"?"tt":"ig");
+  arr.forEach(it=>{const el=document.createElement("div");el.className="item";const pub=state.libTab==="published";const pb=it.platform==="youtube"?"p-yt":(it.platform==="tiktok"?"p-tt":"p-ig");
     const stTxt=it.status==="drafted"?"In your TikTok drafts · ":(it.status==="failed"?"Failed · ":(pub?"Live · ":(it.status==="pending"?"Queued · ":"Scheduled · ")));
-    el.innerHTML=(it.thumb?'<img class="thumb" src="'+it.thumb+'">':'<div class="thumb"></div>')+'<div class="meta"><div class="it">'+it.title+'</div><div class="st muted"><span class="pbadge '+pb+'">'+it.platform+'</span><span class="'+(pub?"dotp":"dotg")+'"></span>'+stTxt+it.when+'</div></div>'+(it.url?'<a class="open" href="'+it.url+'" target="_blank" rel="noreferrer">Open</a>':'');list.appendChild(el);});
+    el.innerHTML=(it.thumb?'<img class="thumb" src="'+esc(it.thumb)+'" alt="">':'<div class="thumb"></div>')+'<div class="meta"><div class="it">'+esc(it.title)+'</div><div class="st muted"><span class="pbadge '+pb+'">'+esc(it.platform)+'</span><span class="'+(pub?"dotp":"dotg")+'"></span>'+stTxt+esc(it.when)+'</div></div>'+(httpUrl(it.url)?'<a class="open" href="'+esc(it.url)+'" target="_blank" rel="noreferrer">Open</a>':'');list.appendChild(el);});
 }
 document.querySelectorAll(".nav button[data-go]").forEach(b=>b.addEventListener("click",()=>go(b.dataset.go)));
 boot();
